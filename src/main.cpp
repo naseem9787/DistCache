@@ -42,6 +42,7 @@ void usage() {
         "                    sharded : worker threads, one mutex per shard\n"
         "  --shards N      number of shards in sharded mode (default 64)\n"
         "  --max-keys N    capacity before LRU eviction (default 0 = unlimited)\n"
+        "  --max-output-mb N  close a client whose unread replies pass N MiB (default 256, 0 = no limit)\n"
         "  --dir PATH      enable persistence (write-ahead log + snapshots) in PATH\n"
         "  --fsync P       always | everysec | no   (default everysec; needs --dir)\n"
         "                    always   : reply only after fdatasync: no acknowledged write is lost\n"
@@ -64,6 +65,7 @@ int main(int argc, char** argv) {
     std::string bind_addr = "127.0.0.1";
     long long iv = 0;
     size_t shards = 64, max_keys = 0;
+    size_t max_output_mb = 256;
     std::string mode = "sharded";
     std::string dir;
     FsyncPolicy fsync_policy = FsyncPolicy::EverySec;
@@ -83,6 +85,7 @@ int main(int argc, char** argv) {
         else if (a == "--mode") mode = next();
         else if (a == "--shards") { if (!parse_int_arg("--shards", next(), 1, 65536, &iv)) return 2; shards = static_cast<size_t>(iv); }
         else if (a == "--max-keys") { if (!parse_int_arg("--max-keys", next(), 0, 1LL << 40, &iv)) return 2; max_keys = static_cast<size_t>(iv); }
+        else if (a == "--max-output-mb") { if (!parse_int_arg("--max-output-mb", next(), 0, 1LL << 20, &iv)) return 2; max_output_mb = static_cast<size_t>(iv); }
         else if (a == "--dir") dir = next();
         else if (a == "--snapshot-mb") { if (!parse_int_arg("--snapshot-mb", next(), 0, 1LL << 20, &iv)) return 2; snapshot_mb = static_cast<uint64_t>(iv); }
         else if (a == "--repl-port") { if (!parse_int_arg("--repl-port", next(), 0, 65535, &iv)) return 2; ro.repl_port = static_cast<int>(iv); want_repl = true; }
@@ -196,7 +199,7 @@ int main(int argc, char** argv) {
             std::printf("replication primary, replication port %d\n", repl->repl_port());
     }
 
-    Server server(*engine, ServerOptions{port, threads, hooks, bind_addr});
+    Server server(*engine, ServerOptions{port, threads, hooks, bind_addr, max_output_mb << 20});
     if (!server.start(&err)) { std::fprintf(stderr, "failed to start: %s\n", err.c_str()); return 1; }
     std::printf("distcache %s listening on %s:%d (mode=%s, workers=%d, shards=%zu, max_keys=%zu)\n", DISTCACHE_VERSION,
                 bind_addr.c_str(), server.port(), engine->mode(), std::max(1, threads), engine->shards(), engine->max_keys());

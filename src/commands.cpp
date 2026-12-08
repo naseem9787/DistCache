@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "glob.hpp"
+#include "metrics.hpp"
 #include "version.hpp"
 #include "rate_limiter.hpp"
 #include "resp.hpp"
@@ -26,20 +27,26 @@ std::string upper(std::string s) {
     return s;
 }
 
+// Replication gates on these two lists: a write command missing here would be accepted by a
+// replica (tests/test_primitives.cpp checks every one of them).
 bool is_write_command(const std::string& c) {
-    return c == "SET" || c == "DEL" || c == "EXPIRE" || c == "PEXPIRE" || c == "PERSIST" || c == "RL.ACQUIRE";
+    return c == "SET" || c == "DEL" || c == "EXPIRE" || c == "PEXPIRE" || c == "PERSIST" || c == "RL.ACQUIRE" ||
+           c == "INCR" || c == "DECR" || c == "INCRBY" || c == "DECRBY" || c == "DELIFEQ";
 }
 bool is_read_command(const std::string& c) {
-    return c == "GET" || c == "TTL" || c == "PTTL" || c == "DBSIZE" || c == "KEYS" || c == "RL.PEEK";
+    return c == "GET" || c == "EXISTS" || c == "TTL" || c == "PTTL" || c == "DBSIZE" || c == "KEYS" || c == "RL.PEEK";
 }
 
 std::string wrong_args(const std::string& cmd) {
     return resp_error("ERR wrong number of arguments for '" + cmd + "' command");
 }
 
+// Only the canonical spelling is a number, as in Redis: "007", "-0", "+1" and " 1" are not.
 bool parse_i64(const std::string& s, int64_t& out) {
     auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
-    return ec == std::errc() && p == s.data() + s.size();
+    if (ec != std::errc() || p != s.data() + s.size()) return false;
+    const size_t first_digit = s[0] == '-' ? 1 : 0;
+    return s[first_digit] != '0' || s.size() == 1;  // a leading zero is only allowed in "0" itself
 }
 
 // Converts "<n>" in seconds or milliseconds to ms, rejecting junk and huge values.
@@ -52,26 +59,90 @@ std::string parse_ttl(const std::string& text, bool seconds, int64_t& ms) {
     return "";
 }
 
+// SET key value [NX | XX | IFEQ expected] [EX seconds | PX milliseconds | KEEPTTL]
 std::string cmd_set(Engine& store, const std::vector<std::string>& args) {
     if (args.size() < 3) return wrong_args("set");
+    enum class Cond { Always, IfMissing, IfPresent, IfEqual };
+    Cond cond = Cond::Always;
+    const std::string* expected = nullptr;
     std::optional<int64_t> ttl_ms;
+    bool keep_ttl = false;
     for (size_t i = 3; i < args.size(); ++i) {
         const std::string opt = upper(args[i]);
-        if ((opt != "EX" && opt != "PX") || ttl_ms || i + 1 >= args.size()) return resp_error("ERR syntax error");
-        int64_t ms;
-        std::string err = parse_ttl(args[++i], opt == "EX", ms);
-        if (!err.empty()) return err;
-        if (ms <= 0) return resp_error("ERR invalid expire time in 'set' command");
-        ttl_ms = ms;
+        if (opt == "NX" || opt == "XX") {
+            if (cond != Cond::Always) return resp_error("ERR syntax error");
+            cond = opt == "NX" ? Cond::IfMissing : Cond::IfPresent;
+        } else if (opt == "IFEQ") {
+            if (cond != Cond::Always || i + 1 >= args.size()) return resp_error("ERR syntax error");
+            cond = Cond::IfEqual;
+            expected = &args[++i];
+        } else if (opt == "KEEPTTL") {
+            if (ttl_ms || keep_ttl) return resp_error("ERR syntax error");
+            keep_ttl = true;
+        } else if (opt == "EX" || opt == "PX") {
+            if (ttl_ms || keep_ttl || i + 1 >= args.size()) return resp_error("ERR syntax error");
+            int64_t ms = 0;
+            std::string err = parse_ttl(args[++i], opt == "EX", ms);
+            if (!err.empty()) return err;
+            if (ms <= 0) return resp_error("ERR invalid expire time in 'set' command");
+            ttl_ms = ms;
+        } else {
+            return resp_error("ERR syntax error");
+        }
     }
-    store.set(args[1], args[2], ttl_ms);
-    return resp_simple("OK");
+    if (cond == Cond::Always && !keep_ttl) {  // plain SET: nothing to read first
+        store.set(args[1], args[2], ttl_ms);
+        return resp_simple("OK");
+    }
+    bool stored = false;
+    store.update(args[1], [&](const std::optional<std::string>& current) -> std::optional<EngineWrite> {
+        if (cond == Cond::IfMissing && current) return std::nullopt;
+        if (cond == Cond::IfPresent && !current) return std::nullopt;
+        if (cond == Cond::IfEqual && (!current || *current != *expected)) return std::nullopt;
+        stored = true;
+        return EngineWrite{args[2], ttl_ms, keep_ttl, false};
+    });
+    return stored ? resp_simple("OK") : resp_null();
+}
+
+// INCR / DECR / INCRBY / DECRBY. The read, the addition and the write happen in one critical
+// section, so concurrent increments are never lost. What is logged and replicated is the RESULT
+// (a SET), never "add 1": applying a record twice must not count twice.
+std::string cmd_incr(Engine& store, const std::string& key, int64_t delta) {
+    std::string reply;
+    store.update(key, [&](const std::optional<std::string>& current) -> std::optional<EngineWrite> {
+        int64_t value = 0;
+        if (current && !parse_i64(*current, value)) {
+            reply = resp_error("ERR value is not an integer or out of range");
+            return std::nullopt;
+        }
+        if (__builtin_add_overflow(value, delta, &value)) {
+            reply = resp_error("ERR increment or decrement would overflow");
+            return std::nullopt;
+        }
+        reply = resp_integer(value);
+        return EngineWrite{std::to_string(value), std::nullopt, true, false};  // an INCR keeps the TTL
+    });
+    return reply;
+}
+
+// DELIFEQ key value: delete only if the key still holds `value`. This is how a lock is released
+// safely: "GET, compare, DEL" from the client can delete a lock someone else acquired in between.
+std::string cmd_delifeq(Engine& store, const std::vector<std::string>& args) {
+    if (args.size() != 3) return wrong_args("delifeq");
+    bool deleted = false;
+    store.update(args[1], [&](const std::optional<std::string>& current) -> std::optional<EngineWrite> {
+        if (!current || *current != args[2]) return std::nullopt;
+        deleted = true;
+        return EngineWrite{std::string(), std::nullopt, false, true};
+    });
+    return resp_integer(deleted ? 1 : 0);
 }
 
 // EXPIRE key seconds / PEXPIRE key milliseconds
 std::string cmd_expire(Engine& store, const std::vector<std::string>& args, bool seconds) {
     if (args.size() != 3) return wrong_args(seconds ? "expire" : "pexpire");
-    int64_t ms;
+    int64_t ms = 0;
     std::string err = parse_ttl(args[2], seconds, ms);
     if (!err.empty()) return err;
     return resp_integer(store.expire(args[1], ms) ? 1 : 0);
@@ -85,11 +156,23 @@ std::string cmd_ttl(Engine& store, const std::vector<std::string>& args, bool se
     return resp_integer(seconds ? (ms + 500) / 1000 : ms);  // seconds are rounded, like Redis
 }
 
-}  // namespace
+// Which counter a command belongs to (INFO "Commandstats").
+metrics::Op op_of(const std::string& c) {
+    using metrics::Op;
+    if (c == "GET") return Op::Get;
+    if (c == "SET") return Op::Set;
+    if (c == "DEL" || c == "DELIFEQ") return Op::Del;
+    if (c == "EXISTS") return Op::Exists;
+    if (c == "INCR" || c == "DECR" || c == "INCRBY" || c == "DECRBY") return Op::Incr;
+    if (c == "EXPIRE" || c == "PEXPIRE" || c == "PERSIST") return Op::Expire;
+    if (c == "TTL" || c == "PTTL") return Op::Ttl;
+    if (c == "RL.ACQUIRE" || c == "RL.PEEK") return Op::RateLimit;
+    if (c == "PING") return Op::Ping;
+    return Op::Other;
+}
 
-std::string execute(Engine& store, const std::vector<std::string>& args, CommandHooks* hooks) {
-    if (args.empty()) return "";  // blank line: nothing to say
-    const std::string cmd = upper(args[0]);
+// `cmd` is args[0] upper-cased.
+std::string dispatch(Engine& store, const std::string& cmd, const std::vector<std::string>& args, CommandHooks* hooks) {
 
     if (hooks && hooks->gates_commands()) {  // replication: READONLY on replicas, LOADING while syncing
         std::string why;
@@ -119,6 +202,25 @@ std::string execute(Engine& store, const std::vector<std::string>& args, Command
         long long removed = 0;
         for (size_t i = 1; i < args.size(); ++i) removed += store.del(args[i]) ? 1 : 0;
         return resp_integer(removed);
+    }
+    if (cmd == "INCR" || cmd == "DECR") {
+        if (args.size() != 2) return wrong_args(cmd == "INCR" ? "incr" : "decr");
+        return cmd_incr(store, args[1], cmd == "INCR" ? 1 : -1);
+    }
+    if (cmd == "INCRBY" || cmd == "DECRBY") {
+        const bool by = cmd == "INCRBY";
+        if (args.size() != 3) return wrong_args(by ? "incrby" : "decrby");
+        int64_t n;
+        if (!parse_i64(args[2], n)) return resp_error("ERR value is not an integer or out of range");
+        if (!by && n == INT64_MIN) return resp_error("ERR decrement would overflow");
+        return cmd_incr(store, args[1], by ? n : -n);
+    }
+    if (cmd == "DELIFEQ") return cmd_delifeq(store, args);
+    if (cmd == "EXISTS") {  // counts the keys that exist; a key named twice counts twice, like Redis
+        if (args.size() < 2) return wrong_args("exists");
+        long long found = 0;
+        for (size_t i = 1; i < args.size(); ++i) found += store.ttl_ms(args[i]) != -2 ? 1 : 0;
+        return resp_integer(found);
     }
     if (cmd == "RL.ACQUIRE") return ratelimit::run(store, args, true);
     if (cmd == "RL.PEEK") return ratelimit::run(store, args, false);
@@ -157,7 +259,7 @@ std::string execute(Engine& store, const std::vector<std::string>& args, Command
                          "\r\nevicted_keys:" + std::to_string(store.evicted_keys()) +
                          "\r\nexpired_keys:" + std::to_string(store.expired_keys()) +
                          "\r\nrl_allowed:" + std::to_string(rl.allowed) + "\r\nrl_denied:" + std::to_string(rl.denied) +
-                         "\r\nrl_errors:" + std::to_string(rl.errors) + "\r\n" +
+                         "\r\nrl_errors:" + std::to_string(rl.errors) + "\r\n" + metrics::info() +
                          (hooks ? hooks->info() : std::string("# Persistence\r\nenabled:no\r\n")) +
 #ifdef DISTCACHE_DIAGNOSTICS
                          diag::report()
@@ -181,4 +283,16 @@ std::string execute(Engine& store, const std::vector<std::string>& args, Command
         return "*0\r\n";  // redis-cli asks for this on startup; an empty list is fine
     }
     return resp_error("ERR unknown command '" + args[0] + "'");
+}
+
+}  // namespace
+
+std::string execute(Engine& store, const std::vector<std::string>& args, CommandHooks* hooks) {
+    if (args.empty()) return "";  // blank line: nothing to say
+    const std::string cmd = upper(args[0]);
+    const auto start = std::chrono::steady_clock::now();
+    std::string reply = dispatch(store, cmd, args, hooks);
+    const auto took = std::chrono::steady_clock::now() - start;
+    metrics::record_command(op_of(cmd), static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count()));
+    return reply;
 }

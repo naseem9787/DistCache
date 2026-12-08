@@ -107,6 +107,13 @@ TEST(NodeReplication, AReplicaRefusesEveryWriteButStillAnswersReadsAndAdminComma
     EXPECT_EQ(cr.cmd({"EXPIRE", "k", "10"}), ro);
     EXPECT_EQ(cr.cmd({"PEXPIRE", "k", "10"}), ro);
     EXPECT_EQ(cr.cmd({"PERSIST", "k"}), ro);
+    EXPECT_EQ(cr.cmd({"SET", "k", "other", "XX"}), ro);
+    EXPECT_EQ(cr.cmd({"INCR", "n"}), ro);
+    EXPECT_EQ(cr.cmd({"DECR", "n"}), ro);
+    EXPECT_EQ(cr.cmd({"INCRBY", "n", "5"}), ro);
+    EXPECT_EQ(cr.cmd({"DECRBY", "n", "5"}), ro);
+    EXPECT_EQ(cr.cmd({"DELIFEQ", "k", "v"}), ro);
+    EXPECT_EQ(cr.cmd({"EXISTS", "k", "n"}), ":1");
     EXPECT_EQ(cr.cmd({"GET", "k"}), "v");  // nothing changed
     EXPECT_EQ(cr.cmd({"PING"}), "+PONG");
     EXPECT_EQ(cr.cmd_array({"KEYS", "*"}), std::vector<std::string>({"k"}));  // reads are allowed
@@ -115,6 +122,28 @@ TEST(NodeReplication, AReplicaRefusesEveryWriteButStillAnswersReadsAndAdminComma
     EXPECT_EQ(cr.read_reply(), "v");
     EXPECT_EQ(cr.read_reply(), ro);
     EXPECT_EQ(cr.read_reply(), "+PONG");
+}
+
+TEST(NodeReplication, AtomicCommandsReplicateTheirResultIncludingTtlAndDeletes) {
+    Node primary(primary_opts());
+    Node replica(replica_opts(primary.svc.repl_port()));
+    Client cp(primary.port()), cr(replica.port());
+    ASSERT_TRUE(wait_until([&] { return replica.svc.replica()->status().state == ReplicationReplica::State::Online; }));
+    EXPECT_EQ(cp.cmd({"SET", "n", "5", "EX", "100"}), "+OK");
+    EXPECT_EQ(cp.cmd({"INCRBY", "n", "37"}), ":42");
+    EXPECT_EQ(cp.cmd({"SET", "lock", "me", "NX", "PX", "60000"}), "+OK");
+    EXPECT_EQ(cp.cmd({"SET", "gone", "x"}), "+OK");
+    EXPECT_EQ(cp.cmd({"DELIFEQ", "gone", "x"}), ":1");
+    const uint64_t before = primary.svc.log().last_offset();
+    EXPECT_EQ(cp.cmd({"SET", "lock", "you", "NX"}), "(nil)");  // refused writes are not logged
+    EXPECT_EQ(cp.cmd({"DELIFEQ", "lock", "you"}), ":0");
+    EXPECT_EQ(primary.svc.log().last_offset(), before);
+
+    ASSERT_TRUE(wait_until([&] { return cr.cmd({"EXISTS", "gone"}) == ":0" && cr.cmd({"GET", "n"}) == "42"; }));
+    EXPECT_EQ(cr.cmd({"GET", "lock"}), "me");
+    const long long ttl = std::stoll(cr.cmd({"TTL", "n"}).substr(1));
+    EXPECT_GT(ttl, 90);  // the INCR kept the TTL, and the replica got it
+    EXPECT_LE(ttl, 100);
 }
 
 TEST(NodeReplication, AReplicaAnswersLoadingWhileItsSnapshotIsBeingInstalled) {

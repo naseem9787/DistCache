@@ -13,6 +13,7 @@
 
 #include <cerrno>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -22,6 +23,7 @@
 
 #include "commands.hpp"
 #include "diag.hpp"
+#include "metrics.hpp"
 #include "resp.hpp"
 #include "store.hpp"
 
@@ -41,13 +43,16 @@ struct Held {
     uint64_t repl;
     int64_t deadline_ms;  // 0 = none
     std::string bytes;
+    std::chrono::steady_clock::time_point since;  // for the ack_wait latency metric
 };
 
 struct Conn {
     std::string in;   // bytes received but not yet parsed
     std::string out;  // replies cleared to leave: durable (or not dependent on durability)
     std::deque<Held> held;  // replies waiting for durability, in order; empty unless fsync=always
+    size_t held_bytes = 0;  // total size of `held`
     bool close_after_flush = false;
+    bool over_limit = false;  // the client is not reading its replies: close it
 };
 
 void epoll_set(int ep, int fd, uint32_t events, int op) {
@@ -64,10 +69,10 @@ void epoll_set(int ep, int fd, uint32_t events, int op) {
 // ---------------------------------------------------------------------------
 class Server::Worker {
 public:
-    Worker(Engine& engine, CommandHooks* hooks, const std::atomic<bool>& running)
-        : engine_(engine), hooks_(hooks), running_(running) {}
+    Worker(Engine& engine, CommandHooks* hooks, const std::atomic<bool>& running, size_t max_output)
+        : engine_(engine), hooks_(hooks), running_(running), max_output_(max_output) {}
     ~Worker() {
-        for (auto& [fd, c] : conns_) close(fd);
+        for (auto& [fd, c] : conns_) { close(fd); metrics::connection_closed(); }
         for (int fd : pending_) close(fd);
         if (wake_ >= 0) close(wake_);
         if (ep_ >= 0) close(ep_);
@@ -146,6 +151,7 @@ private:
         }
         for (int fd : fds) {
             conns_[fd] = Conn{};
+            metrics::connection_opened();
             epoll_set(ep_, fd, EPOLLIN, EPOLL_CTL_ADD);
         }
     }
@@ -171,6 +177,11 @@ private:
             }
         }
         process_input(c);
+        if (c.over_limit) {  // after process_input: its gate() has consumed this thread's pending offsets
+            metrics::output_limit_disconnect();
+            close_conn(fd);
+            return;
+        }
         settle(fd, c);
         flush(fd);
     }
@@ -187,7 +198,8 @@ private:
         const uint64_t repl = hooks_ ? hooks_->take_repl_pending() : 0;
         if ((seq != 0 || repl != 0 || !c.held.empty()) && c.out.size() > batch_start) {
             const int64_t deadline = repl != 0 ? Store::real_now_ms() + hooks_->repl_timeout_ms() : 0;
-            c.held.push_back(Held{seq, repl, deadline, c.out.substr(batch_start)});
+            c.held.push_back(Held{seq, repl, deadline, c.out.substr(batch_start), std::chrono::steady_clock::now()});
+            c.held_bytes += c.held.back().bytes.size();
             c.out.resize(batch_start);
         }
     }
@@ -213,6 +225,9 @@ private:
                 break;
             }
             c.out += h.bytes;
+            metrics::record_ack_wait(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - h.since).count()));
+            c.held_bytes -= h.bytes.size();
             c.held.pop_front();
         }
         if (c.held.empty()) waiting_.erase(fd); else waiting_.insert(fd);
@@ -246,6 +261,12 @@ private:
                 c.close_after_flush = true;
                 break;
             }
+            // Checked BEFORE running the next command, so one reply larger than the limit still gets
+            // through to a client that reads; only a backlog that is already too big ends the connection.
+            if (max_output_ != 0 && c.out.size() + c.held_bytes > max_output_) {
+                c.over_limit = true;
+                break;
+            }
             c.out += execute(engine_, r.args, hooks_);  // <-- the only place workers touch shared state
             offset += r.consumed;
         }
@@ -277,12 +298,13 @@ private:
         waiting_.erase(fd);
         epoll_ctl(ep_, EPOLL_CTL_DEL, fd, nullptr);
         close(fd);
-        conns_.erase(fd);
+        if (conns_.erase(fd) != 0) metrics::connection_closed();
     }
 
     Engine& engine_;
     CommandHooks* hooks_;
     const std::atomic<bool>& running_;
+    const size_t max_output_;
     int ep_ = -1;
     int wake_ = -1;
     std::thread thread_;
@@ -324,7 +346,7 @@ bool Server::start(std::string* error) {
 
     running_.store(true, std::memory_order_release);
     for (int i = 0; i < std::max(1, opts_.workers); ++i) {
-        workers_.push_back(std::make_unique<Worker>(engine_, opts_.hooks, running_));
+        workers_.push_back(std::make_unique<Worker>(engine_, opts_.hooks, running_, opts_.max_output_bytes));
         if (!workers_.back()->init()) { running_ = false; return fail("worker init"); }
     }
     if (opts_.hooks) {  // wake each worker when the log's durable sequence advances

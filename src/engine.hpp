@@ -38,10 +38,13 @@ public:
 // (key, value, remaining ttl in ms or -1 for none)
 using EntryVisitor = std::function<void(const std::string&, const std::string&, int64_t)>;
 
-// What an Engine::update callback wants stored (same meaning as set(key, value, ttl_ms)).
+// What an Engine::update callback wants done to the key. By default: store `value` with `ttl_ms`
+// (same meaning as set(key, value, ttl_ms), so no ttl_ms clears an old TTL).
 struct EngineWrite {
     std::string value;
     std::optional<int64_t> ttl_ms;
+    bool keep_ttl = false;  // keep the key's current deadline instead (INCR, SET ... KEEPTTL)
+    bool remove = false;    // delete the key instead (compare-and-delete); value is ignored
 };
 // Receives the key's live value (nullopt if missing or expired) and returns the write to apply, or
 // nullopt to leave the key alone.

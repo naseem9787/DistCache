@@ -27,6 +27,7 @@
 // to finish, or another thread could observe the structures half-updated.
 //
 // Time is injected (Clock) so tests can move it forward without sleeping.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -84,7 +85,22 @@ public:
         auto it = live(key);
         std::optional<std::string> current;
         if (it != map_.end()) current = it->second.value;
-        if (auto w = fn(current)) set(key, std::move(w->value), w->ttl_ms);
+        auto w = fn(current);
+        if (!w) return;
+        if (w->remove) {
+            if (it == map_.end()) return;
+            erase(it);
+            if (observer_) observer_->on_del(key);
+        } else if (w->keep_ttl && it != map_.end() && it->second.expire_at >= 0) {
+            // Replace the value and leave the deadline (and its index entry) exactly as they are.
+            // The observer takes a REMAINING ttl, which it turns into an absolute deadline for the
+            // log; at least 1 ms, so a record can never mean "no expiry" by accident.
+            touch(it);
+            it->second.value = std::move(w->value);
+            if (observer_) observer_->on_set(key, it->second.value, std::max<int64_t>(1, it->second.expire_at - now()));
+        } else {
+            set(key, std::move(w->value), w->keep_ttl ? std::nullopt : w->ttl_ms);
+        }
     }
 
     // Returns true if the key existed (and wasn't already expired).
@@ -101,7 +117,9 @@ public:
         auto it = live(key);
         if (it == map_.end()) return -2;
         if (it->second.expire_at < 0) return -1;
-        return it->second.expire_at - now();
+        // now() is read again here, after live() read it: if the deadline passed in between, the
+        // difference is negative and -1 / -2 would be mistaken for "no expiry" / "no key".
+        return std::max<int64_t>(0, it->second.expire_at - now());
     }
 
     // Sets/replaces a TTL on an existing key. A TTL <= 0 deletes the key at once.

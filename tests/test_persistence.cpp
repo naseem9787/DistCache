@@ -147,6 +147,31 @@ TEST_P(Recovery, DeadlinesAreAbsoluteSoDowntimeCountsAgainstTtl) {
     EXPECT_EQ(n.rs.expired_skipped, 1u);
 }
 
+TEST_P(Recovery, CountersAndConditionalWritesRecoverTheirResultsAndDeadlines) {
+    TempDir d; Clocks c;
+    {
+        Node n; ASSERT_TRUE(n.open(GetParam(), d.path, c));
+        Engine& e = *n.engine;
+        execute(e, {"SET", "window", "1", "PX", "10000"});
+        c.downtime(2'000);                           // 2 s later, 8 s left
+        execute(e, {"INCR", "window"});              // logged as SET window 2 with the SAME deadline
+        execute(e, {"INCR", "n"});
+        execute(e, {"INCR", "n"});
+        execute(e, {"SET", "lock", "me", "NX"});
+        execute(e, {"SET", "lock", "you", "NX"});    // refused: nothing to log
+        execute(e, {"SET", "tmp", "x"});
+        execute(e, {"DELIFEQ", "tmp", "x"});
+        n.p->close();
+    }
+    c.downtime(3'000);
+    Node n; ASSERT_TRUE(n.open(GetParam(), d.path, c));
+    EXPECT_EQ(n.engine->get("window"), "2");
+    EXPECT_EQ(n.engine->ttl_ms("window"), 5'000);    // 10 - 2 - 3: INCR did not extend or drop it
+    EXPECT_EQ(n.engine->get("n"), "2");              // replaying the log does not count twice
+    EXPECT_EQ(n.engine->get("lock"), "me");
+    EXPECT_FALSE(n.engine->get("tmp"));
+}
+
 TEST_P(Recovery, AKeyOverwrittenWithAnExpiredValueDoesNotResurrectTheOldValue) {
     TempDir d; Clocks c;
     {

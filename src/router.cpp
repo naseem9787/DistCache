@@ -208,7 +208,7 @@ private:
         }
         if (name == "ECHO") { *local = c.size() == 2 ? resp_bulk(c[1]) : wrong_args(name); return kLocal; }
         if (name == "COMMAND") { *local = "*0\r\n"; return kLocal; }
-        if (name == "GET" || name == "TTL" || name == "PTTL" || name == "PERSIST") {
+        if (name == "GET" || name == "TTL" || name == "PTTL" || name == "PERSIST" || name == "INCR" || name == "DECR") {
             if (!need(c.size() == 2)) return kLocal;
             *key = &c[1];
             return kKey;
@@ -218,7 +218,7 @@ private:
             *key = &c[1];
             return kKey;
         }
-        if (name == "EXPIRE" || name == "PEXPIRE") {
+        if (name == "EXPIRE" || name == "PEXPIRE" || name == "INCRBY" || name == "DECRBY" || name == "DELIFEQ") {
             if (!need(c.size() == 3)) return kLocal;
             *key = &c[1];
             return kKey;
@@ -228,7 +228,7 @@ private:
             *key = &c[1];
             return kKey;
         }
-        if (name == "DEL") {
+        if (name == "DEL" || name == "EXISTS") {
             if (!need(c.size() >= 2)) return kLocal;
             if (c.size() == 2) { *key = &c[1]; return kKey; }
             return kBarrier;
@@ -386,11 +386,13 @@ private:
             if (r == "$-1\r\n") return forward(route, *before, c);  // not copied over yet
             return r;
         }
-        if (name == "SET") {
+        if (name == "SET" && is_blind_set(c)) {
             // Remove the old copy FIRST: if this fails we have written nothing, and if the
             // write below fails afterwards the key is simply missing (a cache miss), never
             // stale. The reverse order could leave an old value that migration then copies
             // over the new one.
+            // Only for a BLIND set: NX / XX / IFEQ / KEEPTTL depend on the old copy, so deleting
+            // it first would let SET NX take a lock that somebody else still holds.
             std::string r = forward(route, *before, Cmd{"DEL", key});
             if (!r.empty() && r[0] == '-') return r;
             return forward(route, *now, c);
@@ -403,18 +405,27 @@ private:
             if (!parse_integer_reply(b, &y)) return b;
             return resp_integer((x + y) > 0 ? 1 : 0);
         }
-        if (name == "RL.ACQUIRE" || name == "RL.PEEK") {
-            // The bucket's state lives on exactly one node: the new owner once migrated, else the old
-            // one. A bucket that exists nowhere is created on the NEW owner (so it is not orphaned
-            // when the migration ends), which costs one extra PTTL while a migration is running.
-            if (forward(route, *now, Cmd{"PTTL", key}) != ":-2\r\n") return forward(route, *now, c);
-            if (forward(route, *before, Cmd{"PTTL", key}) != ":-2\r\n") return forward(route, *before, c);
-            return forward(route, *now, c);
+        // Everything else reads the key before (maybe) writing it (INCR, conditional SET, DELIFEQ,
+        // EXPIRE, TTL, RL.*, ...): it must run where the key is NOW, which is the new owner once
+        // migrated, else the old one. A key that exists nowhere is created on the NEW owner, so it
+        // is not orphaned when the migration ends. If either node cannot say, give up: guessing
+        // "not there" would, for example, restart a counter at 1.
+        for (const std::string* node : {now, before}) {
+            const std::string where = forward(route, *node, Cmd{"PTTL", key});
+            if (where.empty() || where[0] == '-') return where;
+            if (where != ":-2\r\n") return forward(route, *node, c);
         }
-        // EXPIRE / PEXPIRE / TTL / PTTL / PERSIST: act on whichever node currently holds the key.
-        std::string where = forward(route, *now, Cmd{"PTTL", key});
-        const std::string& target = (where == ":-2\r\n") ? *before : *now;
-        return forward(route, target, c);
+        return forward(route, *now, c);
+    }
+
+    // SET with no option that looks at the existing value or TTL.
+    static bool is_blind_set(const Cmd& c) {
+        for (size_t i = 3; i < c.size(); ++i) {
+            const std::string opt = upper(c[i]);
+            if (opt == "NX" || opt == "XX" || opt == "IFEQ" || opt == "KEEPTTL") return false;
+            if (opt == "EX" || opt == "PX") ++i;  // skip the number
+        }
+        return true;
     }
 
     // -- commands that involve several nodes -------------------------------------------------
@@ -459,10 +470,10 @@ private:
             }
             return resp_simple("OK");
         }
-        if (name == "DEL") {  // several keys: one DEL per key through the normal single-key path
+        if (name == "DEL" || name == "EXISTS") {  // several keys: one command per key, through the single-key path
             long long total = 0;
             for (size_t i = 1; i < c.size(); ++i) {
-                std::string r = key_command(route, "DEL", Cmd{"DEL", c[i]}, c[i]);
+                std::string r = key_command(route, name, Cmd{name, c[i]}, c[i]);
                 long long v = 0;
                 if (!parse_integer_reply(r, &v)) return r;
                 total += v;

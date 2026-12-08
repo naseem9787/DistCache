@@ -1,5 +1,6 @@
 #include "resp.hpp"
 
+#include <algorithm>
 #include <charconv>
 
 namespace {
@@ -69,7 +70,9 @@ ParseResult parse_command(std::string_view buf) {
         return r;
     }
 
-    r.args.reserve(static_cast<size_t>(count));
+    // `count` is only what the client CLAIMS. Reserving it outright would let a 12-byte request
+    // allocate 32 MB; each argument needs at least 6 bytes ("$0\r\n\r\n"), so bound it by what is here.
+    r.args.reserve(std::min(static_cast<size_t>(count), (buf.size() - pos) / 6 + 1));
     for (long long i = 0; i < count; ++i) {
         if (pos >= buf.size()) return {};
         if (buf[pos] != '$') return make_error("expected '$', got other byte");

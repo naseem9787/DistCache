@@ -23,6 +23,9 @@ struct ServerOptions {
     int workers = 4;      // number of worker (epoll) threads
     CommandHooks* hooks = nullptr;  // persistence (SAVE / INFO / durable-before-reply); may be null
     std::string bind = "0.0.0.0";   // IPv4 address to listen on (the distcache binary defaults to 127.0.0.1)
+    // A client that sends requests but does not read the replies would otherwise make the server
+    // buffer them without limit. Once a connection has this much unsent, it is closed. 0 = no limit.
+    size_t max_output_bytes = 256u << 20;
 };
 
 class Server {
