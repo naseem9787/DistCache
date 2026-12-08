@@ -148,6 +148,22 @@ TEST(ConditionalSet, ContradictoryOptionsAreSyntaxErrors) {
     EXPECT_EQ(s.size(), 0u);
 }
 
+// Found by the differential test: Redis accepts a repeated option, this server rejected it.
+TEST(ConditionalSet, ARepeatedOptionIsAllowedAndTheLastExpiryCounts) {
+    FakeClock c;
+    Store s(c.fn());
+    EXPECT_EQ(run(s, {"SET", "k", "a", "NX", "nx"}), kOk);
+    EXPECT_EQ(run(s, {"SET", "k", "b", "XX", "XX"}), kOk);
+    EXPECT_EQ(run(s, {"SET", "k", "c", "PX", "1000", "PX", "5000"}), kOk);
+    EXPECT_EQ(run(s, {"PTTL", "k"}), ":5000\r\n");
+    EXPECT_EQ(run(s, {"SET", "k", "d", "KEEPTTL", "KEEPTTL"}), kOk);
+    EXPECT_EQ(run(s, {"PTTL", "k"}), ":5000\r\n");
+    EXPECT_EQ(run(s, {"SET", "k", "e", "EX", "junk", "EX", "2"}), kOk);  // only the last value is read
+    EXPECT_EQ(run(s, {"PTTL", "k"}), ":2000\r\n");
+    EXPECT_TRUE(is_error(run(s, {"SET", "k", "f", "EX", "2", "EX", "junk"})));
+    EXPECT_EQ(run(s, {"GET", "k"}), bulk("e"));
+}
+
 // The whole life of a lock: acquire, contend, renew, release, expiry, and the stale holder.
 TEST(Lock, AcquireRenewReleaseAndAStaleHolderCannotTouchTheNewOwnersLock) {
     FakeClock c;

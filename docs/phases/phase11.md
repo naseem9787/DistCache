@@ -54,6 +54,8 @@ within 6.25 % in about 600 counters.
 7. **Sync replication does not make reads safe**, and this had not been written down: another client can read a
    value before any replica has it. Not changed, documented as limitation 17 in the
    [failure model](../design/failure-model.md).
+8. **`SET k v NX NX` was a syntax error here and is not in Redis.** Found by the differential test on its first
+   run in CI: Redis lets an option repeat and takes the last expiry. Fixed, with a test.
 
 Test results under Release, ASan + UBSan and TSan: [data](../benchmarks/phase11/sanitizers.txt).
 

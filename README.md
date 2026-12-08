@@ -230,7 +230,7 @@ are single-machine loopback.
 ## Testing
 
 ```bash
-./build/distcache_tests                                   # the full suite: 330 tests: 329 pass, 1 skipped by design (a recovery test that needs a particular eviction history)
+./build/distcache_tests                                   # the full suite: 331 tests: 330 pass, 1 skipped by design (a recovery test that needs a particular eviction history)
 ./build/distcache_tests --gtest_filter='RateLimiter*:TokenBucket*'          # one area
 python3 bench/harness/chaos.py --seconds 90 --seed 1      # chaos: real processes, random kills/freezes/router restarts, model-checked
 # sanitizers (a 4 GB machine needs -j1):
@@ -238,7 +238,7 @@ cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_
       -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" && cmake --build build-tsan -j1 --target distcache_tests && ./build-tsan/distcache_tests
 ```
 
-ASan+UBSan and TSan each run the same 330 tests: 329 pass, 1 skipped by design, **0 sanitizer reports** (`docs/benchmarks/phase11/sanitizers.txt`). The sanitized `distcache` is built next to the test binary, so the six real-process failover tests run too, with sanitized node processes and report files enabled (none were written). The three real-process failover tests skip themselves when `distcache` is not next to the test binary
+CI runs the same suite under ASan+UBSan and TSan; the last full local sanitizer runs had **0 sanitizer reports** (`docs/benchmarks/phase11/sanitizers.txt`). The sanitized `distcache` is built next to the test binary, so the six real-process failover tests run too, with sanitized node processes and report files enabled (none were written). The three real-process failover tests skip themselves when `distcache` is not next to the test binary
 (the sanitizer builds), which is why those runs report skips. Every phase's tests were also validated by deliberate
 breakages of the code in a scratch copy (Phase 8: 17 mutations, Phase 9: 10, Phase 10: the lost-write fix, the epoch store and the migration repair), and the chaos
 harness found and fixed a real wedge ([phase 10](docs/phases/phase10.md)).

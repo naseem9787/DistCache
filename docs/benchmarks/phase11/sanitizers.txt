@@ -8,6 +8,9 @@ RelWithDebInfo, -fsanitize=address,undefined          330     329        1      
 RelWithDebInfo, -fsanitize=thread                     330     329        1       0  0
   (lock-order detector on)
 
+These runs were made before the last change (repeated SET options, one added test). The Release suite was
+re-run after it: 331 tests, 330 passed, 1 skipped. The sanitizer builds of the final code are the CI jobs.
+
 The skipped test is skipped by design (a recovery case that needs a particular eviction history).
 Sanitizer logs were written to a separate directory per run; "0" means no report file was created and no
 "WARNING: ThreadSanitizer", "ERROR: AddressSanitizer" or "runtime error:" line appeared in the test output.

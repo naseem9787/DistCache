@@ -60,35 +60,46 @@ std::string parse_ttl(const std::string& text, bool seconds, int64_t& ms) {
 }
 
 // SET key value [NX | XX | IFEQ expected] [EX seconds | PX milliseconds | KEEPTTL]
+// As in Redis, an option may be repeated (the last EX/PX value is the one that counts) but two
+// options that contradict each other are a syntax error.
 std::string cmd_set(Engine& store, const std::vector<std::string>& args) {
     if (args.size() < 3) return wrong_args("set");
     enum class Cond { Always, IfMissing, IfPresent, IfEqual };
     Cond cond = Cond::Always;
     const std::string* expected = nullptr;
-    std::optional<int64_t> ttl_ms;
+    const std::string* ttl_text = nullptr;
+    bool ttl_in_seconds = false;
     bool keep_ttl = false;
     for (size_t i = 3; i < args.size(); ++i) {
         const std::string opt = upper(args[i]);
         if (opt == "NX" || opt == "XX") {
-            if (cond != Cond::Always) return resp_error("ERR syntax error");
-            cond = opt == "NX" ? Cond::IfMissing : Cond::IfPresent;
+            const Cond wanted = opt == "NX" ? Cond::IfMissing : Cond::IfPresent;
+            if (cond != Cond::Always && cond != wanted) return resp_error("ERR syntax error");
+            cond = wanted;
         } else if (opt == "IFEQ") {
             if (cond != Cond::Always || i + 1 >= args.size()) return resp_error("ERR syntax error");
             cond = Cond::IfEqual;
             expected = &args[++i];
         } else if (opt == "KEEPTTL") {
-            if (ttl_ms || keep_ttl) return resp_error("ERR syntax error");
+            if (ttl_text) return resp_error("ERR syntax error");
             keep_ttl = true;
         } else if (opt == "EX" || opt == "PX") {
-            if (ttl_ms || keep_ttl || i + 1 >= args.size()) return resp_error("ERR syntax error");
-            int64_t ms = 0;
-            std::string err = parse_ttl(args[++i], opt == "EX", ms);
-            if (!err.empty()) return err;
-            if (ms <= 0) return resp_error("ERR invalid expire time in 'set' command");
-            ttl_ms = ms;
+            const bool seconds = opt == "EX";
+            if (keep_ttl || (ttl_text && seconds != ttl_in_seconds) || i + 1 >= args.size())
+                return resp_error("ERR syntax error");
+            ttl_in_seconds = seconds;
+            ttl_text = &args[++i];
         } else {
             return resp_error("ERR syntax error");
         }
+    }
+    std::optional<int64_t> ttl_ms;
+    if (ttl_text) {
+        int64_t ms = 0;
+        std::string err = parse_ttl(*ttl_text, ttl_in_seconds, ms);
+        if (!err.empty()) return err;
+        if (ms <= 0) return resp_error("ERR invalid expire time in 'set' command");
+        ttl_ms = ms;
     }
     if (cond == Cond::Always && !keep_ttl) {  // plain SET: nothing to read first
         store.set(args[1], args[2], ttl_ms);
