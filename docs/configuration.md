@@ -16,6 +16,7 @@ never a silent default. `--help` prints the list.
 | `--max-keys N` | 0 | LRU capacity (0 = unlimited). **Evicting a rate-limiter bucket resets that limit.** |
 | `--dir PATH` | off | enable persistence (WAL + snapshots) in PATH; recovery runs before the port opens |
 | `--fsync P` | everysec | `always` (reply after fdatasync), `everysec`, `no`. Needs `--dir`. **It also decides failover policy**: only a node with `--fsync always` is re-adopted as primary after a restart; otherwise its replicas are promoted instead (see `docs/design/failure-model.md`). |
+| `--max-output-mb N` | 256 | close a connection whose unread replies pass N MiB (0 = no limit). One reply larger than this still goes through to a client that reads. |
 | `--snapshot-mb N` | 64 | compact the log with a snapshot when a segment passes N MiB (0 = off) |
 | `--repl-port N` | off | serve replicas on this port (this node can be a replication primary). A replica keeps it for its own promotion. |
 | `--replicaof H:P` | off | be a read-only replica of the primary whose **replication** port is H:P |
@@ -52,7 +53,8 @@ At runtime: `RING INFO`, `RING LOOKUP key`, `RING ADD name host port [weight] [M
 
 ## Commands (nodes and router)
 
-`PING ECHO SET(EX|PX) GET DEL EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE KEYS INFO SAVE` and the rate limiter
+`PING ECHO SET(NX|XX|IFEQ, EX|PX|KEEPTTL) GET DEL EXISTS INCR DECR INCRBY DECRBY DELIFEQ EXPIRE PEXPIRE TTL PTTL PERSIST
+DBSIZE KEYS INFO SAVE` (see `docs/design/locks.md`) and the rate limiter
 `RL.ACQUIRE key capacity rate [cost]`, `RL.PEEK key capacity rate [cost]` (see `docs/design/rate-limiter.md`).
 Node control commands, used by the router (and by hand in the demos): `ROLE`, `LEASE epoch ms`, `PROMOTE epoch`,
 `REPLICAOF host port epoch`.
@@ -63,7 +65,11 @@ Node control commands, used by the router (and by hand in the demos): `ROLE`, `L
 * **Readiness:** `scripts/healthcheck.sh PORT` exits 0 when the process answers and, if it is a replica, its link is
   up and synchronised; for the router, when `SHARD STATUS` shows no unhealthy shard. The Docker image uses it as `HEALTHCHECK`.
 * **`INFO`** has sections `# Server` (version, pid, uptime), `# Concurrency`, `# Stats` (keys, evictions, expirations,
-  `rl_allowed`/`rl_denied`/`rl_errors`), `# Persistence` (WAL records/fsyncs, recovery time) and `# Replication`
+  `rl_allowed`/`rl_denied`/`rl_errors`), `# Clients` (connected, total, closed for the output limit), `# Commandstats`
+  (calls per command group), `# Latency` (`exec_*`: server-side execution time of data commands; `ack_wait_*`: time a
+  reply was held for fsync or replica acks), `# Persistence` (WAL records/fsyncs, recovery time) and `# Replication`
   (role, epoch, lease remaining, offsets, per-replica state and lag, resync counters). The router's `INFO` shows the
   ring, `migrating`/`migration_pending`, forwarded commands and backend errors, and the shard states.
+* **Dashboard:** `python3 tools/dashboard.py` shows a local cluster live and serves Prometheus `/metrics` on
+  127.0.0.1:8080 (`--nodes`, `--router`, `--port`, `--load`).
 * **`SHARD EVENTS`** is the coordinator's timeline (failure detected, promoted, re-pointed, demoted, recovered).

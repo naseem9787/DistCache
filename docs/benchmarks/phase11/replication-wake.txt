@@ -1,0 +1,41 @@
+Experiment: what a replica costs a single write, and an optimisation that was measured and NOT adopted.
+Machine: i5-11260H, WSL2, loopback, one primary + one replica, async replication, g++ 15.2 -O3.
+
+1. Found by the new INFO latency histograms: server-side execution time of INCR
+   (one redis-cli client, 30,000 sequential INCRs)
+
+     plain node                          p50  0.64 us   p99  1.4 us
+     + write-ahead log (everysec)        p50  2.4  us   (at 200 INCR/s)
+     + replication, 1 replica            p50 14.8  us   p99 25.6 us
+
+2. Cause, confirmed by removing the call (diagnostic build only, replication would stall):
+
+     current code (notify_all while holding the log mutex)   p50 14.8 us  p99 25.6 us
+     no notify at all                                        p50  1.2 us  p99  8.7 us
+     notify after unlocking                                  p50 14.8 us  p99 27.6 us
+     notify after unlocking, at most once per sleep          p50 14.3 us  p99 25.6 us
+
+   The cost is the futex wake-up of the sleeping sender thread itself. It is paid by the writer, inside
+   the engine's shard lock, whenever the sender is asleep, which at low load is every write.
+   Moving the call does not help a single sequential client.
+
+3. Under concurrency (50 connections, SET only, 5 s runs, 4 interleaved rounds, medians).
+   "lag" = replica lag in records sampled every 200 ms; "cut" = times the replica fell out of the 64 MiB
+   backlog and was disconnected for a full resynchronisation, summed over the 4 rounds.
+
+     pipeline 1        req/s      p50 us   p99 us    lag      cut
+     current          236,375      178      623        49       0
+     after unlock     300,870      137      434        63       0     (+27 % req/s, p99 -30 %)
+     once per sleep   300,505      137      451        56       0
+
+     pipeline 16
+     current          536,474     1376     3408    26,678       5     (min 511k, max 806k: noisy)
+     after unlock     920,864      778     2015   350,344      23     (+72 % req/s, lag 13x, cut 4.6x as often)
+     once per sleep   833,248      819     2359   368,640      24
+
+Decision: NOT adopted. At pipeline 16 the primary then outruns the replica's single apply thread, so the gain
+turns into lag and into replicas being thrown off the backlog. The slow wake-up acts as accidental
+back-pressure. The same shape of result as the Phase 10 experiment (final/repl-log-ab.txt).
+
+What would be needed first (not done): a faster apply path on the replica, or explicit flow control between
+primary and replica; then the wake-up can be moved off the writer's path safely.

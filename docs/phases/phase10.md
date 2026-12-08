@@ -143,6 +143,7 @@ primary; the closed-loop clients understate queueing delay.
 ## 6. Not done / not verified
 
 * Docker Compose was never run (no Docker available). The tested equivalent is `scripts/cluster.sh`.
+  (Since then: CI builds the image and runs the compose cluster, including a failover, on every push.)
 * Network partitions other than "node unreachable by the router" are untested.
 * The chaos harness runs 90-second sessions on one machine over loopback; it found a real defect and passes
   after the fix, but it is evidence, not a proof.

@@ -3,7 +3,7 @@
 DistCache is a **single-coordinator, lease-fenced primary/replica system**. It is *not* consensus (no Raft or
 Paxos), and it does not claim zero data loss or production-grade split-brain prevention. This document lists
 each failure, what the system does, and which test or measurement backs the claim. Detailed arguments:
-`replication.md` (Phase 8) and `rate-limiter.md` (Phase 9).
+`replication.md` (Phase 8), `rate-limiter.md` (Phase 9) and `locks.md` (Phase 11).
 
 ## 1. Handled (with evidence)
 
@@ -77,3 +77,12 @@ each failure, what the system does, and which test or measurement backs the clai
     split between old and new owners; restart it with the old node list and re-run the migration.
 15. **Resource limits**: the router runs one thread per client connection; the coordinator probes sequentially.
     Neither is built for thousands of shards or connections.
+16. **A lock built on `SET NX` is a lease, not mutual exclusion**: a holder that pauses past the TTL carries on
+    while another holds it, there are no fencing tokens, and under async replication a failover can grant it twice
+    (`locks.md`).
+17. **Reads are not held back for pending writes.** In `--repl-sync N` (and `--fsync always`) mode only the writer's
+    reply waits. The change is already in memory, so another client can read it before any replica has it; if the
+    write then times out or the primary dies, that value can disappear although somebody saw it. Checked on a live
+    pair: with the replica frozen, a second client read the new value while the writer was still waiting and was
+    then disconnected. The no-loss guarantee is about *acknowledged writes*, not about everything a reader observed;
+    reads here are not linearizable.

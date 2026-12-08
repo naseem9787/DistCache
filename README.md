@@ -6,8 +6,8 @@
 
 A Redis-compatible, distributed in-memory cache and rate limiter written from scratch in C++17: RESP over
 TCP, TTL and LRU, a multi-threaded engine, a write-ahead log with snapshots, consistent-hash sharding behind
-a router, primary/replica replication with automatic lease-fenced failover, and a token-bucket rate limiter
-that rides on all of it. Everything is measured on one machine and every guarantee comes with the test or
+a router, primary/replica replication with automatic lease-fenced failover, atomic counters and locks, a
+token-bucket rate limiter that rides on all of it, and latency metrics with a live dashboard. Everything is measured on one machine and every guarantee comes with the test or
 benchmark behind it, and the cases it **cannot** handle are written down
 ([`docs/design/failure-model.md`](docs/design/failure-model.md)).
 
@@ -17,10 +17,15 @@ split-brain prevention beyond what is proven under stated timing assumptions.
 <p align="center"><img src="docs/media/demo.svg" alt="Terminal replay of scripts/demo_full.sh: routing, replication, rate limiting, kill -9 failover, rejoin and live rebalancing" width="880"></p>
 <p align="center"><sub>The real output of <a href="scripts/demo_full.sh"><code>scripts/demo_full.sh</code></a> (full text in <a href="docs/demo-output.txt"><code>docs/demo-output.txt</code></a>): a 2-shard cluster routes keys, rate-limits, survives <code>kill -9</code> of a primary with nothing acknowledged lost, rejoins it as a replica, and rebalances live.</sub></p>
 
+<p align="center"><img src="docs/media/dashboard.png" alt="Live dashboard after kill -9 of a primary: a replica promoted to primary, 5,031 acknowledged writes, 5,031 stored, none lost" width="760"></p>
+<p align="center"><sub><a href="tools/dashboard.py"><code>tools/dashboard.py</code></a> a few seconds after <code>kill -9</code> of shard a's primary under write load: a2 was promoted, every acknowledged write is still there, and the 12 requests that got no answer are reported as unknown rather than guessed.</sub></p>
+
 ```bash
 cmake -S . -B build -G Ninja && cmake --build build          # needs a C++17 compiler (developed with g++ 15.2), CMake, Ninja, GoogleTest; redis-cli for the demos
 ./build/distcache --port 6380                                 # one node (listens on 127.0.0.1 only; see --bind)
 redis-cli -p 6380 SET session:1 abc EX 60
+redis-cli -p 6380 INCR page:views                             # atomic counter
+redis-cli -p 6380 SET lock:report worker-1 NX PX 30000        # take a lock; release with: DELIFEQ lock:report worker-1
 redis-cli -p 6380 RL.ACQUIRE api:user:42 100 10               # token bucket: burst 100, 10 tokens/s -> [allowed, remaining, retry_after_ms, reset_after_ms]
 scripts/demo_full.sh                                          # the whole system in 40 seconds: routing, replication, rate limiting, failover, rejoin, live rebalancing
 ```
@@ -43,6 +48,7 @@ scripts/demo_full.sh                                          # the whole system
 | 8 | replication (async and `sync N`), partial/full resync, lease-fenced automatic failover | [phase 8](docs/phases/phase8.md), [design + proofs](docs/design/replication.md) |
 | 9 | distributed rate limiter (`RL.ACQUIRE`/`RL.PEEK`) | [phase 9](docs/phases/phase9.md), [design](docs/design/rate-limiter.md) |
 | 10 | integration, chaos testing, two correctness fixes, resumable migration, hardening, packaging | [phase 10](docs/phases/phase10.md) |
+| 11 | atomic counters and conditional writes, latency histograms, back-pressure, dashboard, fuzzing, differential testing against Redis | [phase 11](docs/phases/phase11.md), [locks](docs/design/locks.md) |
 
 ## Architecture
 
@@ -114,10 +120,21 @@ scripts/cluster.sh down
 scripts/demo_full.sh                  # the narrated end-to-end demo (output saved in docs/demo-output.txt)
 ```
 
-**Docker Compose (written, NOT run: the development machine has no Docker).** `Dockerfile` and
-`docker-compose.yml` define the same topology with health checks (`scripts/healthcheck.sh`); treat them as a
-starting point. Nodes are started **without** `--replicaof`: roles belong to the router (see `scripts/cluster.sh`
-for the trap this avoids).
+**Watch it live.** With the cluster up:
+
+```bash
+python3 tools/dashboard.py --load     # open http://127.0.0.1:8080, then kill a primary in another terminal
+```
+
+The page shows every node's role, epoch, replication offset and lag, commands per second and latency; `--load`
+writes `INCR`s through the router and shows acknowledged against stored. `/metrics` serves the same numbers in
+Prometheus format.
+
+**Docker Compose.** `Dockerfile` and `docker-compose.yml` define the same topology with health checks
+(`scripts/healthcheck.sh`). CI builds the image, starts the cluster, kills a primary and checks the failover on
+every push ([`scripts/ci_compose_test.sh`](scripts/ci_compose_test.sh)); it has not been run on the development
+machine, which has no Docker. Nodes are started **without** `--replicaof`: roles belong to the router (see
+`scripts/cluster.sh` for the trap this avoids).
 
 **Configuration** is flags only, all validated: [`docs/configuration.md`](docs/configuration.md) (every flag,
 defaults, health checks, what `INFO` shows). Default bind is `127.0.0.1`; there is **no authentication**.
@@ -127,9 +144,12 @@ defaults, health checks, what `INFO` shows). Default bind is `127.0.0.1`; there 
 | command | |
 |---|---|
 | `PING ECHO` | |
-| `SET key value [EX s \| PX ms]`, `GET`, `DEL key [key ...]` | |
+| `SET key value [NX \| XX \| IFEQ old] [EX s \| PX ms \| KEEPTTL]` | conditional writes are atomic; a refused one answers nil |
+| `GET`, `DEL key [key ...]`, `EXISTS key [key ...]` | multi-key commands are **not** atomic across keys |
+| `INCR DECR key`, `INCRBY DECRBY key n` | atomic, keep the TTL, refuse overflow; replicated as the resulting value |
+| `DELIFEQ key value` | delete only if the value matches: [how to build a lock, and what it does not guarantee](docs/design/locks.md) |
 | `EXPIRE PEXPIRE TTL PTTL PERSIST` | absolute deadlines, so TTLs survive WAL recovery, replication and failover |
-| `DBSIZE KEYS pattern INFO SAVE` | `INFO` sections: Server, Concurrency, Stats, Persistence, Replication |
+| `DBSIZE KEYS pattern INFO SAVE` | `INFO` sections: Server, Concurrency, Stats, Clients, Commandstats, Latency, Persistence, Replication |
 | `RL.ACQUIRE key capacity rate [cost]` | take tokens: reply `[allowed 1\|0, remaining, retry_after_ms, reset_after_ms]` |
 | `RL.PEEK key capacity rate [cost]` | same answer, nothing consumed (a read; stale on replicas) |
 | router: `RING INFO`, `RING LOOKUP key`, `RING ADD name host port [weight] [MIGRATE]`, `RING REMOVE name [MIGRATE]`, `RING RESUME`, `RING ABORT`, `SHARD STATUS`, `SHARD EVENTS` | live topology changes; a migration with errors stays pending until `RESUME` |
@@ -187,6 +207,7 @@ are separated in each document.
 | replication, failover (final session) | final session on the finished code: the replication log alone costs **52 %** of pipelined writes (1.01M vs 2.12M req/s); async +1 replica **-72 %** (594k) and `sync 1` **-72 %** (587k) at pipeline 16, **-47 % / -71 %** at pipeline 1 (p50 336 us vs 88 us); failover after `kill -9` takes **2.6 s** with the default lease (0.65 s with a 500 ms lease), **0 of 25,542** acknowledged writes missing in 20 kills; full resync ~1.3-1.5M keys/s (1M keys in 0.79 s); a replica that also serves heavy reads while the primary is pipelined is cut off and resynchronised in 5 of 5 runs - [phase 8](docs/phases/phase8.md), [`docs/benchmarks/final/replication/`](docs/benchmarks/final/replication/report.md) |
 | rate limiter, Phase 9 | hot bucket accurate to 0.9997-1.0000 of the fluid limit, safety bound held in 60/60 runs; 3-node smart client 3.1x one node on many keys (1.9x at pipeline 16), a single hot key does not scale; allowed calls are writes so replication costs what writes cost; across 5 `kill -9` failovers per policy the capacity was never exceeded with `sync 1` and by at most 1 token with async - [phase 9](docs/phases/phase9.md), `docs/benchmarks/phase9/` |
 | replication-log cost | one thread appends in 173 ns; 4 threads together reach only ~2.5-2.9M records/s (mutex + shared cache lines) and the log alone halves pipelined write throughput; a lock-free ring is the real fix and was **not** attempted (it re-opens the Phase 8 proofs) - [phase 10](docs/phases/phase10.md), `docs/benchmarks/final/repl-log-profile-*.txt` |
+| observability cost, Phase 11 | per-command counters and latency histograms cost 2.4 % (pipeline 1) and 3.9 % (pipeline 16); they showed that an attached replica raises a write's execution time from 0.6 to 14.8 us (waking the sender thread inside the shard lock); a fix worth +27 to +72 % throughput was **rejected** because it multiplied replica lag - [phase 11](docs/phases/phase11.md), `docs/benchmarks/phase11/` |
 | chaos | 11 runs of 90 s (seeds 1-8 and three repeats of seed 5): 129 injected faults (39 primary kills, 49 replica kills, 17 SIGSTOP freezes, 24 router restarts), about **1.26M live acknowledged keys and 126k acknowledged deletes verified**, no loss, no resurrection, no bucket over its allowance, one primary per shard, replicas converged; one run is a suspended host (see `docs/benchmarks/final/chaos-notes.md`) |
 
 ## Design trade-offs
@@ -203,12 +224,13 @@ are separated in each document.
 
 See [`docs/design/failure-model.md`](docs/design/failure-model.md) section 3 for the complete, numbered list. In short: single coordinator,
 timing-based fencing, async tail loss, sync-N is memory-only, no authentication/TLS, router throughput ceiling,
-untested partitions other than node-unreachable, Docker files unrun, and benchmark numbers are single-machine loopback.
+untested partitions other than node-unreachable, locks without fencing tokens, only string values, and benchmark numbers
+are single-machine loopback.
 
 ## Testing
 
 ```bash
-./build/distcache_tests                                   # the full suite: 302 tests: 301 pass, 1 skipped by design (a recovery test that needs a particular eviction history),
+./build/distcache_tests                                   # the full suite: 330 tests: 329 pass, 1 skipped by design (a recovery test that needs a particular eviction history)
 ./build/distcache_tests --gtest_filter='RateLimiter*:TokenBucket*'          # one area
 python3 bench/harness/chaos.py --seconds 90 --seed 1      # chaos: real processes, random kills/freezes/router restarts, model-checked
 # sanitizers (a 4 GB machine needs -j1):
@@ -216,20 +238,27 @@ cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_
       -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" && cmake --build build-tsan -j1 --target distcache_tests && ./build-tsan/distcache_tests
 ```
 
-ASan+UBSan and TSan each run the same 302 tests on the final code: 301 pass, 1 skipped by design, **0 sanitizer reports** (`docs/benchmarks/final/sanitizers.txt`). The sanitized `distcache` is built next to the test binary, so the six real-process failover tests run too, with sanitized node processes and report files enabled (none were written). The three real-process failover tests skip themselves when `distcache` is not next to the test binary
+ASan+UBSan and TSan each run the same 330 tests: 329 pass, 1 skipped by design, **0 sanitizer reports** (`docs/benchmarks/phase11/sanitizers.txt`). The sanitized `distcache` is built next to the test binary, so the six real-process failover tests run too, with sanitized node processes and report files enabled (none were written). The three real-process failover tests skip themselves when `distcache` is not next to the test binary
 (the sanitizer builds), which is why those runs report skips. Every phase's tests were also validated by deliberate
 breakages of the code in a scratch copy (Phase 8: 17 mutations, Phase 9: 10, Phase 10: the lost-write fix, the epoch store and the migration repair), and the chaos
 harness found and fixed a real wedge ([phase 10](docs/phases/phase10.md)).
+
+**Tested against things I did not write.** CI runs two [fuzz targets](fuzz/README.md) with libFuzzer under
+ASan+UBSan (the protocol parser, and command execution with the check that a store fed only the replication stream
+ends up identical), and a [differential test](tools/diff_redis.py) that sends the same 200,000 random commands to
+DistCache and to a real Redis and compares every reply.
 
 ## Repository layout
 
 ```
 src/            engine (store, synced_store), server, RESP, WAL/persistence, hash ring, router, coordinator,
-                replication (repl_log, replication, node_replication, record_apply), rate_limiter, main binaries
+                replication (repl_log, replication, node_replication, record_apply), rate_limiter, metrics, main binaries
+fuzz/           libFuzzer targets for the parser and for command execution
+tools/          dashboard.py (live cluster view, Prometheus metrics), diff_redis.py (differential test)
 tests/          gtest suites per area (unit, in-process cluster, real-process e2e, integration)
 bench/          loadgen (closed-loop, smart client, rate-limit mode), microbenchmarks, bench/harness/*.py (experiments + chaos)
 scripts/        cluster.sh, demo_full.sh, demo_cluster.sh, demo_replication.sh, healthcheck.sh, health_probe.sh, bench scripts
-docs/phases/    one document per phase (4-10); docs/design/ (replication, rate-limiter, failure-model); docs/configuration.md
+docs/phases/    one document per phase (4-11); docs/design/ (replication, rate-limiter, locks, failure-model); docs/configuration.md
 docs/benchmarks/  raw data and generated reports per phase and the final session; docs/demo-output.txt
-Dockerfile, docker-compose.yml   (untested)
+Dockerfile, docker-compose.yml   (built and exercised in CI)
 ```

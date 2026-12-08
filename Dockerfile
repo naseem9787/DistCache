@@ -3,8 +3,8 @@
 #   docker run --rm -p 6380:6380 distcache                 # a single node (listens on 0.0.0.0 inside the container)
 # For the whole cluster use docker-compose.yml.
 #
-# NOTE: this file and docker-compose.yml were written on a machine without Docker and have NOT been run.
-# The same topology is exercised by scripts/cluster.sh, which is tested.
+# CI builds this image and runs the compose cluster on every push (scripts/ci_compose_test.sh).
+# The same topology without Docker: scripts/cluster.sh.
 FROM debian:12-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
         g++ cmake ninja-build make ca-certificates libgtest-dev \

@@ -1,0 +1,15 @@
+Cost of the INFO metrics (per-command counters + latency histogram) and the output-limit check.
+A = server built at commit 8562bfe (before Phase 11). B = server built from the Phase 11 source.
+Same machine and load generator; 50 connections, 80 % GET / 20 % SET, 64-byte values, 100k keys preloaded,
+5 s measured after 1 s warm-up; 7 rounds, order alternated; medians (min, max). No errors in any run.
+
+  pipeline   build    req/s median      min          max        p99 us    vs A
+      1      A           450,192      413,204      459,291       278
+      1      B           439,189      419,852      443,224       287      -2.4 %
+     16      A         2,230,573    2,021,414    2,277,363       803
+     16      B         2,143,661    2,038,589    2,177,354       836      -3.9 %
+
+The difference is of the same order as the run-to-run spread, so read it as "a few percent", not as a precise
+figure. The two clock reads per command are the expected cause; this was not profiled.
+
+Not measured: other workloads, and the cost with replication or persistence on.

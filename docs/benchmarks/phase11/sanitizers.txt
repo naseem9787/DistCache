@@ -1,0 +1,16 @@
+Full test suite under each build, version 1.1.0
+Machine: i5-11260H, WSL2 (kernel 6.18), g++ 15.2.0
+
+build                                               tests  passed  skipped  failed  sanitizer reports
+Release                                               330     329        1       0  -
+RelWithDebInfo, -fsanitize=address,undefined          330     329        1       0  0
+  (detect_leaks=1, -fno-sanitize-recover=undefined)
+RelWithDebInfo, -fsanitize=thread                     330     329        1       0  0
+  (lock-order detector on)
+
+The skipped test is skipped by design (a recovery case that needs a particular eviction history).
+Sanitizer logs were written to a separate directory per run; "0" means no report file was created and no
+"WARNING: ThreadSanitizer", "ERROR: AddressSanitizer" or "runtime error:" line appeared in the test output.
+
+CI runs ThreadSanitizer with detect_deadlocks=0, because the older runtime on the CI image aborts when a thread
+holds more than 64 locks (see .github/workflows/ci.yml). The run above had the detector on.
