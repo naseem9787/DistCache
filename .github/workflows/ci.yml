@@ -98,3 +98,49 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the image, start 2 shards x 3 nodes + router, kill a primary, check failover
         run: bash scripts/ci_compose_test.sh
+
+  fuzz:
+    name: Fuzz (libFuzzer + ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libgtest-dev
+      - name: Build the fuzz targets
+        env:
+          CXX: clang++
+        run: |
+          cmake -S . -B build -G Ninja -DDISTCACHE_FUZZ=ON \
+            -DCMAKE_CXX_FLAGS="-g -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build --target fuzz_resp fuzz_commands
+      - name: Fuzz the protocol parser
+        run: ./build/fuzz_resp -max_total_time=60 -max_len=4096 -print_final_stats=1
+      - name: Fuzz command execution and the replication stream
+        run: ./build/fuzz_commands -max_total_time=90 -max_len=2048 -dict=fuzz/commands.dict -print_final_stats=1
+
+  redis-diff:
+    name: Differential test against Redis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libgtest-dev redis-server redis-tools
+      - name: Build the node
+        run: |
+          cmake -S . -B build -G Ninja
+          cmake --build build --target distcache
+      - name: Same random commands to both servers, same replies
+        run: |
+          python3 -m py_compile tools/*.py
+          redis-server --version
+          redis-server --port 6390 --save "" --appendonly no --daemonize yes
+          ./build/distcache --port 6380 &
+          for i in $(seq 1 50); do redis-cli -p 6380 PING && redis-cli -p 6390 PING && break; sleep 0.2; done
+          for seed in 1 2 3 4 5; do python3 tools/diff_redis.py --seed $seed; done
